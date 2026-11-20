@@ -18,9 +18,9 @@ use crate::AconfigdError;
 use log::debug;
 use openssl::hash::{Hasher, MessageDigest};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Get device security patch date
@@ -144,7 +144,18 @@ pub(crate) fn copy_file_with_fsync(src: &Path, dst: &Path, mode: u32) -> Result<
         errmsg,
     })?;
 
-    Ok(())
+    sync_parent_dir(dst)
+}
+
+/// Flush the directory entry of file, so a rename into it survives a power cut
+fn sync_parent_dir(file: &Path) -> Result<(), AconfigdError> {
+    let dir = match file.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    File::open(dir).and_then(|dir_file| dir_file.sync_all()).map_err(|errmsg| {
+        AconfigdError::FailToWriteFile { file: dir.display().to_string(), errmsg }
+    })
 }
 
 /// Copy file without fsync
@@ -214,11 +225,25 @@ pub(crate) fn write_pb_to_file<T: protobuf::Message>(
     let bytes = protobuf::Message::write_to_bytes(pb).map_err(|errmsg| {
         AconfigdError::FailToSerializePb { file: file.display().to_string(), errmsg }
     })?;
-    std::fs::write(file, bytes).map_err(|errmsg| AconfigdError::FailToWriteFile {
+
+    // Write to a temp file, fsync it, then atomically rename it over the target, so a
+    // power cut never leaves a truncated pb file behind
+    let temp_file = PathBuf::from(format!("{}.tmp", file.display()));
+    let write_temp_file = || -> std::io::Result<()> {
+        let mut f = File::create(&temp_file)?;
+        f.write_all(&bytes)?;
+        f.sync_all()
+    };
+    write_temp_file().map_err(|errmsg| AconfigdError::FailToWriteFile {
+        file: temp_file.display().to_string(),
+        errmsg,
+    })?;
+    std::fs::rename(&temp_file, file).map_err(|errmsg| AconfigdError::FailToWriteFile {
         file: file.display().to_string(),
         errmsg,
     })?;
-    Ok(())
+
+    sync_parent_dir(file)
 }
 
 /// The digest is returned as a hexadecimal string.
@@ -272,7 +297,7 @@ pub(crate) fn get_file_mtime(file: &Path) -> Result<u128, AconfigdError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use aconfigd_protos::ProtoLocalFlagOverrides;
+    use aconfigd_protos::{ProtoFlagOverride, ProtoLocalFlagOverrides};
     use std::io::Write;
     use tempfile::tempdir;
 
@@ -320,6 +345,25 @@ mod tests {
         let pb = ProtoLocalFlagOverrides::new();
         write_pb_to_file(&pb, &test_pb).unwrap();
         assert!(test_pb.exists());
+    }
+
+    #[test]
+    fn test_write_pb_to_file_overwrite() {
+        let tmp_dir = tempdir().unwrap();
+        let test_pb = tmp_dir.path().join("test.pb");
+        let mut pb = ProtoLocalFlagOverrides::new();
+        write_pb_to_file(&pb, &test_pb).unwrap();
+
+        let mut flag = ProtoFlagOverride::new();
+        flag.set_package_name(String::from("com.android.aconfig.storage.test_1"));
+        flag.set_flag_name(String::from("enabled_rw"));
+        flag.set_flag_value(String::from("false"));
+        pb.overrides.push(flag);
+        write_pb_to_file(&pb, &test_pb).unwrap();
+
+        let new_pb: ProtoLocalFlagOverrides = read_pb_from_file(&test_pb).unwrap();
+        assert_eq!(new_pb.overrides.len(), 1);
+        assert!(!PathBuf::from(format!("{}.tmp", test_pb.display())).exists());
     }
 
     #[test]

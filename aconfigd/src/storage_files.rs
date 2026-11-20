@@ -31,7 +31,7 @@ use aconfig_storage_write_api::{
 };
 use aconfigd_protos::{ProtoFlagOverride, ProtoLocalFlagOverrides, ProtoPersistStorageRecord};
 use anyhow::anyhow;
-use log::debug;
+use log::{debug, warn};
 use memmap2::{Mmap, MmapMut};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -789,6 +789,22 @@ impl StorageFiles {
             return Ok(false);
         }
 
+        // A boot file truncated by a reset before writeback must not be reused.
+        if !Self::has_same_file_size(
+            &self.storage_record.boot_flag_val,
+            &self.storage_record.persist_flag_val,
+        )? || !Self::has_same_file_size(
+            &self.storage_record.boot_flag_info,
+            &self.storage_record.persist_flag_info,
+        )? {
+            warn!(
+                "boot storage files for container {} do not match persist storage files in size, \
+                 recreate them",
+                &self.storage_record.container
+            );
+            return Ok(false);
+        }
+
         let persist_mtime = *[
             get_file_mtime(&self.storage_record.persist_flag_val)?,
             get_file_mtime(&self.storage_record.persist_flag_info)?,
@@ -804,6 +820,15 @@ impl StorageFiles {
         );
 
         Ok(boot_mtime > persist_mtime)
+    }
+
+    fn has_same_file_size(boot_file: &Path, persist_file: &Path) -> Result<bool, AconfigdError> {
+        let get_file_size = |file: &Path| {
+            std::fs::metadata(file).map(|metadata| metadata.len()).map_err(|errmsg| {
+                AconfigdError::FailToGetFileMetadata { file: file.display().to_string(), errmsg }
+            })
+        };
+        Ok(get_file_size(boot_file)? == get_file_size(persist_file)?)
     }
 
     /// Apply both server and local overrides
@@ -1632,6 +1657,29 @@ mod tests {
             get_file_mtime(&storage_files.storage_record.boot_flag_info).unwrap()
                 > new_boot_info_mtime
         );
+    }
+
+    #[test]
+    fn test_apply_all_staged_overrides_with_zero_sized_boot_file() {
+        let container = ContainerMock::new();
+        let root_dir = StorageRootDirMock::new();
+        let mut storage_files = create_mock_storage_files(&container, &root_dir);
+        storage_files.apply_all_staged_overrides(false).unwrap();
+
+        // boot file truncated by a reset before writeback, but still newer than persist file
+        let f = std::fs::File::create(&storage_files.storage_record.boot_flag_val).unwrap();
+        f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1)).unwrap();
+        drop(f);
+        assert_eq!(
+            std::fs::metadata(&storage_files.storage_record.boot_flag_val).unwrap().len(),
+            0
+        );
+
+        storage_files.apply_all_staged_overrides(false).unwrap();
+        assert!(has_same_content(
+            &storage_files.storage_record.persist_flag_val,
+            &storage_files.storage_record.boot_flag_val
+        ));
     }
 
     #[test]

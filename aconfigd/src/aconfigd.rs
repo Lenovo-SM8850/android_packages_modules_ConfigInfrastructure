@@ -32,6 +32,18 @@ use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
+/// Boot storage files are copied with fsync unless explicitly disabled. Without fsync,
+/// a reset before writeback leaves zero sized boot files that later boots keep reusing.
+fn boot_file_copy_fsync_required() -> Result<bool, AconfigdError> {
+    let fsync_setting_prop =
+        rustutils::android::system_properties::read("ro.aconfigd.boot_file_copy_fsync_enabled")
+            .map_err(|errmsg| AconfigdError::FailToReadSystemProperty {
+                name: String::from("ro.aconfigd.boot_file_copy_fsync_enabled"),
+                errmsg,
+            })?;
+    Ok(fsync_setting_prop != Some(String::from("off")))
+}
+
 // Aconfigd that is capable of doing both one shot storage file init and socket
 // service
 #[derive(Debug)]
@@ -213,13 +225,7 @@ impl Aconfigd {
 
         self.storage_manager.apply_staged_ota_flags()?;
 
-        let fsync_setting_prop =
-            rustutils::android::system_properties::read("ro.aconfigd.boot_file_copy_fsync_enabled")
-                .map_err(|errmsg| AconfigdError::FailToReadSystemProperty {
-                    name: String::from("ro.aconfigd.boot_file_copy_fsync_enabled"),
-                    errmsg,
-                })?;
-        let fsync_required = (fsync_setting_prop == Some(String::from("on")));
+        let fsync_required = boot_file_copy_fsync_required()?;
 
         for container in ["system", "system_ext", "product", "vendor"] {
             self.storage_manager.apply_all_staged_overrides(container, fsync_required)?;
@@ -232,6 +238,8 @@ impl Aconfigd {
     /// storage files and create new boot storage files for each mainline
     /// container
     pub fn initialize_mainline_storage(&mut self) -> Result<(), AconfigdError> {
+        let fsync_required = boot_file_copy_fsync_required()?;
+
         // get all the apex dirs to visit
         let mut dirs_to_visit = Vec::new();
         let apex_dir = PathBuf::from("/apex");
@@ -301,7 +309,7 @@ impl Aconfigd {
                 &default_flag_info,
             )?;
 
-            self.storage_manager.apply_all_staged_overrides(container, false)?;
+            self.storage_manager.apply_all_staged_overrides(container, fsync_required)?;
         }
 
         self.storage_manager.write_persist_storage_records_to_file(
@@ -393,7 +401,10 @@ impl Aconfigd {
             &self.security_patch,
             &self.persist_storage_records,
         )?;
-        self.storage_manager.apply_all_staged_overrides(request_pb.container(), false)?;
+        self.storage_manager.apply_all_staged_overrides(
+            request_pb.container(),
+            boot_file_copy_fsync_required()?,
+        )?;
 
         let mut return_pb = ProtoStorageReturnMessage::new();
         return_pb.mut_new_storage_message();
