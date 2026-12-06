@@ -827,6 +827,54 @@ mod tests {
     }
 
     #[test]
+    fn test_update_container_storage_files_with_corrupt_local_overrides() {
+        let container = ContainerMock::new();
+        let root_dir = StorageRootDirMock::new();
+        let mut manager = StorageFilesManager::new(&root_dir.tmp_dir.path());
+        init_storage(&container, &mut manager);
+        add_example_overrides(&mut manager);
+
+        // zero fill the local overrides file
+        let local_overrides_file = manager
+            .get_storage_files(&container.name)
+            .unwrap()
+            .storage_record
+            .local_overrides
+            .clone();
+        let corrupt_file = PathBuf::from(format!("{}.corrupt", local_overrides_file.display()));
+        std::fs::write(&local_overrides_file, [0u8; 64]).unwrap();
+
+        // copy files with more flags over so that the container digest changes
+        std::fs::copy("./tests/data/container_with_more_flags.package.map", &container.package_map)
+            .unwrap();
+        std::fs::copy("./tests/data/container_with_more_flags.flag.map", &container.flag_map)
+            .unwrap();
+        std::fs::copy("./tests/data/container_with_more_flags.flag.val", &container.flag_val)
+            .unwrap();
+        std::fs::copy("./tests/data/container_with_more_flags.flag.info", &container.flag_info)
+            .unwrap();
+
+        // update container, the unparsable local overrides are dropped
+        manager
+            .add_or_update_container_storage_files(
+                &container.name,
+                &container.package_map,
+                &container.flag_map,
+                &container.flag_val,
+                &container.flag_info,
+            )
+            .unwrap();
+        assert_eq!(std::fs::read(&corrupt_file).unwrap(), [0u8; 64]);
+        let pb = read_pb_from_file::<ProtoLocalFlagOverrides>(&local_overrides_file).unwrap();
+        assert!(pb.overrides.is_empty());
+
+        // server overrides are kept
+        let storage_files = manager.get_storage_files(&container.name).unwrap();
+        assert_eq!(storage_files.get_all_server_overrides().unwrap().len(), 2);
+        assert!(storage_files.get_all_local_overrides().unwrap().is_empty());
+    }
+
+    #[test]
     fn test_overrides_after_update_container_with_some_flag_become_RO() {
         let container = ContainerMock::new();
         let root_dir = StorageRootDirMock::new();

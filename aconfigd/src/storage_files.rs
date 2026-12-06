@@ -15,7 +15,8 @@
  */
 
 use crate::utils::{
-    copy_file, get_file_mtime, get_files_digest, read_pb_from_file, remove_file, write_pb_to_file,
+    copy_file, get_file_mtime, get_files_digest, read_pb_from_file, read_pb_from_file_or_recover,
+    remove_file, write_pb_to_file,
 };
 use crate::AconfigdError;
 use aconfig_storage_file::{
@@ -886,13 +887,14 @@ impl StorageFiles {
             .collect())
     }
 
-    /// Get all local overrides
+    /// Get all local overrides, an unparsable local overrides file counts as none
     pub(crate) fn get_all_local_overrides(
         &mut self,
     ) -> Result<Vec<ProtoFlagOverride>, AconfigdError> {
         debug!("get all staged local overrides for container {}", &self.storage_record.container);
-        let pb =
-            read_pb_from_file::<ProtoLocalFlagOverrides>(&self.storage_record.local_overrides)?;
+        let pb = read_pb_from_file_or_recover::<ProtoLocalFlagOverrides>(
+            &self.storage_record.local_overrides,
+        )?;
         Ok(pb.overrides)
     }
 

@@ -17,7 +17,7 @@
 use crate::storage_files_manager::StorageFilesManager;
 use crate::utils::{
     get_build_fingerprint, get_security_patch, has_build_changed_or_regressed, read_pb_from_file,
-    remove_file, write_pb_to_file,
+    read_pb_from_file_or_recover, remove_file, write_pb_to_file,
 };
 use crate::AconfigdError;
 use aconfigd_protos::{
@@ -99,7 +99,9 @@ impl Aconfigd {
 
     /// Check for flag wipe
     pub fn check_for_flag_wipe(&self) -> Result<(), AconfigdError> {
-        let pb = read_pb_from_file::<ProtoPersistStorageRecords>(&self.persist_storage_records)?;
+        let pb = read_pb_from_file_or_recover::<ProtoPersistStorageRecords>(
+            &self.persist_storage_records,
+        )?;
 
         let fingerprint_change = pb.has_build_fingerprint()
             && has_build_changed_or_regressed(pb.build_fingerprint(), &self.build_fingerprint);
@@ -149,7 +151,9 @@ impl Aconfigd {
 
     /// Remove inactive boot storage file copies
     pub fn remove_inactive_boot_files(&mut self) -> Result<(), AconfigdError> {
-        let pb = read_pb_from_file::<ProtoPersistStorageRecords>(&self.persist_storage_records)?;
+        let pb = read_pb_from_file_or_recover::<ProtoPersistStorageRecords>(
+            &self.persist_storage_records,
+        )?;
         let boot_dir = self.root_dir.join("boot");
         for entry in pb.records.iter() {
             if !Path::new(entry.package_map()).exists()
@@ -167,7 +171,9 @@ impl Aconfigd {
 
     /// Initialize aconfigd from persist storage records
     pub fn initialize_from_storage_record(&mut self) -> Result<(), AconfigdError> {
-        let pb = read_pb_from_file::<ProtoPersistStorageRecords>(&self.persist_storage_records)?;
+        let pb = read_pb_from_file_or_recover::<ProtoPersistStorageRecords>(
+            &self.persist_storage_records,
+        )?;
         for entry in pb.records.iter() {
             self.storage_manager.add_storage_files_from_pb(entry);
         }
@@ -1268,6 +1274,46 @@ mod tests {
         aconfigd.initialize_mainline_storage().unwrap();
         let entries: Vec<_> = std::fs::read_dir(&root_dir.flags_dir).into_iter().collect();
         assert!(entries.len() > 0);
+    }
+
+    fn verify_init_recovers_from_corrupt_storage_records(corrupt_records: &[u8]) {
+        let container = ContainerMock::new();
+        let root_dir = StorageRootDirMock::new();
+        let mut aconfigd = create_mock_aconfigd(&root_dir);
+        let corrupt_file =
+            PathBuf::from(format!("{}.corrupt", aconfigd.persist_storage_records.display()));
+        std::fs::write(&corrupt_file, b"older corrupt records").unwrap();
+        std::fs::write(&aconfigd.persist_storage_records, corrupt_records).unwrap();
+        assert!(read_pb_from_file::<ProtoPersistStorageRecords>(&aconfigd.persist_storage_records)
+            .is_err());
+
+        aconfigd.check_for_flag_wipe().unwrap();
+        aconfigd.initialize_from_storage_record().unwrap();
+        assert!(!aconfigd.persist_storage_records.exists());
+        assert_eq!(std::fs::read(&corrupt_file).unwrap(), corrupt_records);
+
+        // the next container added writes valid storage records again
+        add_mockup_container_storage(&container, &mut aconfigd);
+        aconfigd.remove_inactive_boot_files().unwrap();
+        let pb = read_pb_from_file::<ProtoPersistStorageRecords>(&aconfigd.persist_storage_records)
+            .unwrap();
+        assert_eq!(pb.records.len(), 1);
+        assert_eq!(pb.records[0].container(), "mockup");
+    }
+
+    #[test]
+    fn test_init_with_zero_filled_storage_records() {
+        verify_init_recovers_from_corrupt_storage_records(&[0u8; 8346]);
+    }
+
+    #[test]
+    fn test_init_with_truncated_storage_records() {
+        let container = ContainerMock::new();
+        let root_dir = StorageRootDirMock::new();
+        let mut aconfigd = create_mock_aconfigd(&root_dir);
+        add_mockup_container_storage(&container, &mut aconfigd);
+        let records = std::fs::read(&aconfigd.persist_storage_records).unwrap();
+        verify_init_recovers_from_corrupt_storage_records(&records[..records.len() / 2]);
     }
 
     #[test]

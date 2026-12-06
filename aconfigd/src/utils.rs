@@ -15,7 +15,7 @@
  */
 
 use crate::AconfigdError;
-use log::debug;
+use log::{debug, error, warn};
 use openssl::hash::{Hasher, MessageDigest};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -215,6 +215,33 @@ pub(crate) fn read_pb_from_file<T: protobuf::Message>(file: &Path) -> Result<T, 
     protobuf::Message::parse_from_bytes(data.as_ref()).map_err(|errmsg| {
         AconfigdError::FailToParsePbFromBytes { file: file.display().to_string(), errmsg }
     })
+}
+
+/// Read pb from file, treating a file that cannot be parsed as missing. The bad file
+/// is kept as <file>.corrupt for diagnosis, so it does not fail every later read.
+pub(crate) fn read_pb_from_file_or_recover<T: protobuf::Message>(
+    file: &Path,
+) -> Result<T, AconfigdError> {
+    match read_pb_from_file::<T>(file) {
+        Err(parse_err @ AconfigdError::FailToParsePbFromBytes { .. }) => {
+            error!("{}, moving it aside and continuing without it", parse_err);
+            let corrupt_file = PathBuf::from(format!("{}.corrupt", file.display()));
+            if let Err(rename_err) = std::fs::rename(file, &corrupt_file) {
+                warn!(
+                    "fail to rename {} to {}: {:?}, removing it",
+                    file.display(),
+                    corrupt_file.display(),
+                    rename_err
+                );
+                if let Err(remove_err) = std::fs::remove_file(file) {
+                    warn!("fail to remove file {}: {:?}", file.display(), remove_err);
+                    return Err(parse_err);
+                }
+            }
+            Ok(T::new())
+        }
+        result => result,
+    }
 }
 
 /// Write pb to file
